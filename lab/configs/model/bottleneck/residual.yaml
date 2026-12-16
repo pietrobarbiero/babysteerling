@@ -5,14 +5,52 @@ bottleneck:
 
 loss:
   losses:
-    token:
-      - _target_: babysteerling.loss.TokenLoss
-      - 1.0
+    # token:
+    #   - _target_: babysteerling.loss.TokenLoss
+    #   - 1.0
     concept:
       - _target_: babysteerling.loss.ConceptLoss
       - 1.0
     token_residual:
       - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    # token_pred:
+    #   - _target_: babysteerling.loss.TokenLoss
+    #   - 1.0
+    token_residual_pred:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    express_on:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    express_on_concept:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off_concept:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    express_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    express_on_concept_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off_concept_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
       - 1.0
   metrics:
     token:
@@ -25,3 +63,11 @@ loss:
       _target_: babysteerling.metric.CausalConceptEffect
     causal_concept_effect_concept:
       _target_: babysteerling.metric.CausalConceptEffect
+    lifted_mass_effect_concept:
+      _target_: babysteerling.metric.LiftedMassEffect
+    lifted_mass_effect_concept_pred:
+      _target_: babysteerling.metric.LiftedMassEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity
+    perplexity_residual:
+      _target_: babysteerling.metric.Perplexity

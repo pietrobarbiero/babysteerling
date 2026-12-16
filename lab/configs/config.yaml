@@ -2,10 +2,11 @@ defaults:
   - data/corpus: tinystories
   - data/atlas
   - model: default
-  - model/backbone: alm
-  - model/bottleneck: steerling
+  - model/bottleneck: block_residual
   - experiment/wandb
   - experiment/training
+  - experiment/intervention_eval
+  - model/backbone: alm # after experiment/intervention_eval so dlm.yaml's override of it sticks
   - model/steering
   - _self_
 

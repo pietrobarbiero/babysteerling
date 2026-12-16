@@ -3,6 +3,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from torchmetrics import Metric
 from torchmetrics.classification import MultilabelAUROC, MultilabelAveragePrecision
+from torchmetrics.text import Perplexity as _Perplexity
 
 
 class NullMetric(nn.Module):
@@ -59,11 +60,43 @@ class TokenAccuracy(Metric):
         return (self.correct.float() / self.total).item()
 
 
-class ConceptAUC(Metric):
-    """Computes Macro & Micro ROC-AUC and PR-AUC for document-level soft-OR predictions."""
+class Perplexity(_Perplexity):
+    """Next-token perplexity; mirrors TokenAccuracy's update(prediction, target) call signature.
 
-    def __init__(self):
+    Overrides the parent's update() to accumulate log-probabilities via log_softmax instead of
+    its softmax().log(): an ablation head (e.g. the concept-only prediction in
+    ConceptResidualMixin) can produce logit gaps of 100+, which underflow softmax to an exact
+    0.0 in float32 and poison the whole epoch's perplexity to inf even though the true
+    (numerically stable) log-probability is a large but finite number.
+    """
+
+    def update(self, prediction: torch.Tensor, target: torch.Tensor, *extra):
+        if prediction is None:
+            return
+        log_probs = F.log_softmax(prediction.reshape(-1, prediction.shape[-1]), dim=-1)
+        target = target.reshape(-1)
+        if self.ignore_index is not None:
+            mask = target.ne(self.ignore_index)
+            target = target.where(mask, torch.zeros_like(target))
+        else:
+            mask = torch.ones_like(target, dtype=torch.bool)
+        selected = log_probs[torch.arange(target.numel(), device=target.device), target][mask]
+        self.total_log_probs -= selected.sum()
+        self.count += mask.sum()
+
+    def compute(self) -> float:
+        if self.count == 0:
+            return 0.0
+        return super().compute().item()
+
+
+class ConceptAUC(Metric):
+    """Macro ROC-AUC/PR-AUC for block-aggregated soft-OR concept predictions -- must average
+    blocks the same way ConceptLoss does, since this scores that same trained quantity."""
+
+    def __init__(self, block_len: int = 32):
         super().__init__()
+        self.block_len = block_len
         self.num_concepts: int | None = None
         self.auroc_metric: MultilabelAUROC | None = None
         self.ap_metric: MultilabelAveragePrecision | None = None
@@ -100,14 +133,15 @@ class ConceptAUC(Metric):
             self._lazy_init(num_concepts, device=concept_logits.device)
 
         for batch_idx, tok_start, tok_end, concept_ids in doc_spans:
-            # Span logits shape: [doc_len, n]
-            z_span = concept_logits[batch_idx, tok_start:tok_end, :]
+            z_span = concept_logits[batch_idx, tok_start:tok_end, :]  # [doc_len, n]
 
-            # log P(absent) = sum over tokens of -softplus(z_i)
-            log_p_none = -F.softplus(z_span).sum(dim=0)  # shape: [n]
-
-            # P(any) = 1 - exp(log_p_none)
-            p_any = -torch.expm1(log_p_none)  # shape: [n]
+            # Average each block's own log P(absent), not one sum over the whole span
+            log_p_nones = [
+                -F.softplus(z_span[i : i + self.block_len]).sum(dim=0)
+                for i in range(0, z_span.shape[0], self.block_len)
+            ]
+            log_p_none = torch.stack(log_p_nones).mean(dim=0)  # [n]
+            p_any = -torch.expm1(log_p_none)  # [n]
 
             targets = torch.zeros(
                 self.num_concepts, dtype=torch.long, device=p_any.device
@@ -154,6 +188,35 @@ class CausalConceptEffect(Metric):
         diff = (logits_1 - logits_0).abs()  # shape: [B, T, vocab]
         self.total_effect += diff.sum()
         self.total_count += diff.numel()
+
+    def compute(self) -> float:
+        if self.total_count == 0:
+            return 0.0
+        return (self.total_effect / self.total_count).item()
+
+
+class LiftedMassEffect(Metric):
+    """Mean lifted-token probability mass (as in ExpressLoss) with the concept forced on minus
+    forced off, at attributed positions. Unlike CausalConceptEffect's logit difference, this
+    depends on the non-intervened concepts through the softmax."""
+
+    def __init__(self):
+        super().__init__()
+        self.add_state("total_effect", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state(
+            "total_count",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+
+    def update(self, logits_1, logits_0, lifted_token_ids, position_mask):
+        if lifted_token_ids is None or position_mask is None:
+            return
+        ids = lifted_token_ids.long()  # shape: [B, 1, num_lifted]
+        mass_1 = torch.take_along_dim(F.softmax(logits_1, dim=-1), ids, dim=-1).sum(-1)  # [B, T]
+        mass_0 = torch.take_along_dim(F.softmax(logits_0, dim=-1), ids, dim=-1).sum(-1)  # [B, T]
+        self.total_effect += (mass_1 - mass_0)[position_mask].sum()
+        self.total_count += position_mask.sum()
 
     def compute(self) -> float:
         if self.total_count == 0:

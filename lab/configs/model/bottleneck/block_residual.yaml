@@ -1,0 +1,36 @@
+# @package _global_
+# Same architecture as model/bottleneck=residual, except "concepts" is predicted once per
+# fixed-size causal block (mean-pooled latent, see babysteerling.nn.encoder.BlockMeanPoolToConcept)
+# instead of per token, shifted by one whole block, and supervised against lifted-token
+# OR-aggregated block labels (BlockConceptLoss) instead of doc-level known_labels/ConceptLoss.
+bottleneck:
+  bottleneck: block_residual
+  tie_weights: true
+  concept_block_len: 32
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      - _target_: babysteerling.loss.BlockConceptLoss
+      - 1.0
+    token_residual:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    token_residual:
+      _target_: babysteerling.metric.TokenAccuracy
+    concept:
+      _target_: babysteerling.metric.ConceptAUC
+    causal_concept_effect:
+      _target_: babysteerling.metric.CausalConceptEffect
+    causal_concept_effect_concept:
+      _target_: babysteerling.metric.CausalConceptEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity
+    perplexity_residual:
+      _target_: babysteerling.metric.Perplexity

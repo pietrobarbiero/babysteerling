@@ -1,0 +1,11 @@
+# @package _global_
+# CSM, with the concept loss also training the backbone (concept predictor reads latent, not latent.detach()).
+defaults:
+  - concept_steering
+  - _self_
+
+bottleneck:
+  detach_concept_latent: false
+
+model:
+  wandb_name: alm-concept_steering_joint

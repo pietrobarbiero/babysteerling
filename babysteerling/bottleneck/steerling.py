@@ -17,7 +17,7 @@ from torch_concepts.nn import (
 from ..backbone.lm import ILM
 from ..loss import NullLoss
 from ..metric import NullMetric
-from .utils import _out_concepts_and_n
+from .utils import _out_concepts_and_n, concept_cluster, concept_topk_heatmap
 from .. import steering
 from ..nn.encoder import (
     ConceptToLowRankEmbeddings,
@@ -43,6 +43,9 @@ class SteerlingMixin(ILM):
         steering_every_n_steps: int = 10,
         inj_layer: int = 1,
         tau: float = 4.0,
+        concept_label_embeddings: torch.Tensor | None = None,
+        group_similarity_threshold: float = 0.6,
+        group_max_cluster_size: int = 8,
         token_loss: nn.Module | None = None,
         concept_loss: nn.Module | None = None,
         reconstruction_loss: nn.Module | None = None,
@@ -53,6 +56,7 @@ class SteerlingMixin(ILM):
         token_metric: nn.Module | None = None,
         concept_metric: nn.Module | None = None,
         causal_concept_effect_metric: nn.Module | None = None,
+        perplexity_metric: nn.Module | None = None,
         **kwargs,
     ):
         super().__init__(
@@ -66,6 +70,16 @@ class SteerlingMixin(ILM):
         self.steering_every_n_steps = steering_every_n_steps
         self.inj_layer = inj_layer
         self.tau = tau
+        self.group_similarity_threshold = group_similarity_threshold
+        self.group_max_cluster_size = group_max_cluster_size
+        # Plain attribute, not a buffer: concept_cluster() only ever indexes this with Python
+        # ints inside a per-row loop (never a gradient-requiring GPU op), but as a buffer
+        # Lightning's `.to(device)` moved it to MPS, so every `.item()` call in that loop forced
+        # a synchronous MPS->CPU transfer -- hundreds per training step across a batch, which
+        # measurably destabilized and slowed training. Kept CPU-resident instead.
+        self.concept_label_embeddings = (
+            concept_label_embeddings.cpu() if concept_label_embeddings is not None else None
+        )
 
         self.token_loss = token_loss or NullLoss()
         self.concept_loss = concept_loss or NullLoss()
@@ -77,6 +91,7 @@ class SteerlingMixin(ILM):
         self.token_metric = token_metric or NullMetric()
         self.concept_metric = concept_metric or NullMetric()
         self.causal_concept_effect_metric = causal_concept_effect_metric or NullMetric()
+        self.perplexity_metric = perplexity_metric or NullMetric()
 
         self._bottleneck = nn.ModuleDict(
             {
@@ -225,7 +240,29 @@ class SteerlingMixin(ILM):
             "token": self.token_metric,
             "concept": self.concept_metric,
             "causal_concept_effect": self.causal_concept_effect_metric,
+            "perplexity": self.perplexity_metric,
         }
+
+    def diagnostics(self, decode_fn, *args, **kwargs):
+        # Same trick as ConceptResidualMixin: project each concept's own learned embedding
+        # straight through the head's weight matrix. Deliberately bypasses the
+        # reconstruction = known + unknown + residual pathway (where residual := latent -
+        # known - unknown exactly cancels any known_embedding change, see causal_concept_effect
+        # on Steerling being identically zero) -- this reads the concept's raw direction, not
+        # its effect through that self-cancelling sum.
+        known_embeddings_module = self.bottleneck["known_embeddings"]
+        known_embeddings = (
+            known_embeddings_module.A @ known_embeddings_module.B
+            if known_embeddings_module.rank is not None
+            else known_embeddings_module.K
+        )
+        concept_weights = (
+            known_embeddings @ self._head.head.weight.T
+        )  # shape: [n_concepts, vocab_size]
+        heatmap = concept_topk_heatmap(
+            concept_weights, self.known_concepts.members, decode_fn
+        )
+        return {"concept_topk_heatmap": heatmap}
 
     def step(self, batch: dict, *args, **kwargs) -> dict[str, torch.Tensor]:
         x, extras = self.prepare_input(batch)
@@ -236,12 +273,6 @@ class SteerlingMixin(ILM):
         intervention_ids = batch.get("random_intervention_ids")
         lifted_token_ids = batch.get("lifted_tokens_intervention_ids")
         known_labels = batch.get("known_labels")
-        B, T, C = known_labels.shape
-        intervention_mask = intervention_ids == torch.arange(
-            C, device=intervention_ids.device
-        )
-        intervened_labels_1 = torch.where(intervention_mask, 1.0, known_labels)
-        intervened_labels_0 = torch.where(intervention_mask, 0.0, known_labels)
         losses = {}
 
         # inference
@@ -300,9 +331,42 @@ class SteerlingMixin(ILM):
                 if known_embeddings.rank is None
                 else known_embeddings.A @ known_embeddings.B
             )
-            directions = F.normalize(
-                table[concept_ids], dim=-1
-            )  # shape: [B, D], each row's own concept direction
+            if self.concept_label_embeddings is not None:
+                # Group-forced, mirroring ConceptResidualMixin.step()'s express_on/off grouping:
+                # inject the SUM of every semantically-related concept's own direction (not just
+                # the anchor's), so the steering signal -- and therefore steering_loss, which
+                # scores the resulting generation -- reflects the whole cluster being pushed at
+                # once, not a single concept. respond_loss stays keyed to the anchor concept_id
+                # alone, same as express_on/off's lifted_token_ids staying anchor-only in
+                # ConceptResidualMixin -- only the forced/injected evidence is group-wide, the
+                # loss target isn't widened to the cluster's union.
+                all_concept_ids = list(range(table.shape[0]))
+                # concept_cluster() needs per-row .item() calls -- pulled to CPU once up front
+                # so each one doesn't force its own MPS->CPU sync. table[cluster] stays indexed
+                # against the on-device table itself, since that's a learned parameter that
+                # needs to keep flowing gradients.
+                concept_ids_cpu = concept_ids.cpu()
+                directions = torch.stack(
+                    [
+                        F.normalize(
+                            table[
+                                concept_cluster(
+                                    cid.item(),
+                                    self.concept_label_embeddings,
+                                    all_concept_ids,
+                                    self.group_similarity_threshold,
+                                    self.group_max_cluster_size,
+                                )
+                            ].sum(dim=0),
+                            dim=-1,
+                        )
+                        for cid in concept_ids_cpu
+                    ]
+                )  # shape: [B, D], each row's cluster-summed direction
+            else:
+                directions = F.normalize(
+                    table[concept_ids], dim=-1
+                )  # shape: [B, D], each row's own concept direction
             gamma = steering.calibrate_gamma(
                 directions, self._head, self.tau
             )  # shape: [B]
@@ -328,24 +392,45 @@ class SteerlingMixin(ILM):
 
         # metrics
         if not self.training:
-            # only to diagnose the model: compute causal effect of intervening on concepts
-            output_1 = self.inference.query(
-                query=["next_token"],
-                evidence={"concepts": intervened_labels_1, "latent": latent},
+            # Forcing "concepts" as PGM evidence is a no-op by construction here
+            # (reconstruction = known + unknown + residual, residual := latent - known -
+            # unknown, so it cancels out exactly regardless of value -- see diagnostics()'s
+            # comment). Use a genuinely causal intervention instead: inject the intervened
+            # concept's own learned direction into the hidden state itself (same mechanism as
+            # the training-time steering/respond losses above), forced to 1 (+gamma) and to 0
+            # (-gamma) symmetrically, matching AddDirectionStrategy's x -> x + gamma*direction.
+            # This perturbs `latent` before the known/unknown/residual split even happens, so
+            # it isn't subject to that cancellation.
+            concept_ids = intervention_ids.reshape(-1).long()  # shape: [B]
+            known_embeddings_module = self.bottleneck["known_embeddings"]
+            table = (
+                known_embeddings_module.K
+                if known_embeddings_module.rank is None
+                else known_embeddings_module.A @ known_embeddings_module.B
             )
-            output_0 = self.inference.query(
-                query=["next_token"],
-                evidence={"concepts": intervened_labels_0, "latent": latent},
-            )
-            logits_1, logits_0 = (
-                output_1.logits["next_token"],
-                output_0.logits["next_token"],
+            directions = F.normalize(table[concept_ids], dim=-1)  # shape: [B, D]
+            gamma = steering.calibrate_gamma(directions, self._head, self.tau)
+            with steering.injected_at(
+                self, directions, gamma, batch["position_mask"], self.inj_layer
+            ):
+                steer_x_1, _ = self.prepare_input(batch)
+                steer_out_1 = self.inference.query(
+                    query=["next_token"], evidence={"input": steer_x_1}
+                )
+            with steering.injected_at(
+                self, directions, -gamma, batch["position_mask"], self.inj_layer
+            ):
+                steer_x_0, _ = self.prepare_input(batch)
+                steer_out_0 = self.inference.query(
+                    query=["next_token"], evidence={"input": steer_x_0}
+                )
+            self.causal_concept_effect_metric.update(
+                logits_1=steer_out_1.logits["next_token"],
+                logits_0=steer_out_0.logits["next_token"],
             )
 
-            self.causal_concept_effect_metric.update(
-                logits_1=logits_1, logits_0=logits_0
-            )
             self.token_metric.update(prediction=t_logits, target=t_targets)
+            self.perplexity_metric.update(prediction=t_logits, target=t_targets)
             self.concept_metric.update(concept_logits=c_logits, doc_spans=doc_spans)
 
         return {k: v for k, v in losses.items() if v is not None}

@@ -8,6 +8,10 @@ num_documents: 5000
 tagging_model: Qwen/Qwen2.5-1.5B-Instruct
 tagging_batch_size: 16
 tagging_max_new_tokens: 150
+# Tags fixed-size token blocks instead of whole documents, matching the bottleneck's concept
+# OR-aggregation block size -- see babysteerling.loss.ConceptLoss and
+# lab/_prototype_pipeline_quality_smoke.py.
+block_len: 32
 # {document} placeholder is required. This default assumes short children's stories (e.g.
 # TinyStories); use a different atlas config with a matching prompt for a different corpus.
 tag_prompt_template: |-
@@ -20,7 +24,12 @@ tag_prompt_template: |-
 
 # Stage 2: clustering
 embed_model: all-MiniLM-L6-v2
-k: 150
+# null = auto-size k from unique_tags/target_tags_per_cluster (see build_concepts()) -- a fixed
+# k=150 (tuned for whole-document tags) leaves giant incoherent catch-all clusters once block_len
+# above makes tags come from many more, smaller chunks.
+k: null
+target_tags_per_cluster: 20
+coherence_threshold: 0.3
 min_cluster_size: 3
 tags_per_label_prompt: 15
 dedup_threshold: 0.9
@@ -43,6 +52,10 @@ similarity_floor: 0.3
 lifted_top_k: 50
 lifted_min_support: 5
 lifted_metric: log_likelihood  # "log_likelihood" (default) or "lift" (Section 4.4's original metric)
+# Off by default (match pre-existing behavior) until validated -- see lab/reports/lifted_tokens_review.txt
+lifted_p_value: null  # G^2 significance gate (metric=log_likelihood only); e.g. 0.01
+lifted_word_start_only: false  # drop BPE continuation pieces (e.g. 'oo', 'ct') that can't carry meaning alone
+lifted_specificity_reweight: false  # discount tokens shared by many concepts (see lifted_words.py)
 
 # Post-processing (extra LLM generation cost when enabled): synthetic positive/negative/
 # unrelated text prototypes per concept, see babysteerling/data/babyatlas/concept_prototypes.py

@@ -10,8 +10,55 @@ from torch_concepts.nn import ParametricCPD
 from ..nn.backbone import TransformerModel, TokensToEmbeddings
 
 
+def query_next_token(
+    inference,
+    x: torch.Tensor,
+    query_name: str = "next_token",
+    concept_override: tuple[list[int], float] | None = None,
+):
+    """Runs the query_name query given backbone input x -- shared by every generate() loop
+    (ALM, BlockCausalDLM). query_name is which PGM node to read the output from (see
+    LM.generation_query -- every model uses plain "next_token" except ConceptResidualMixin,
+    whose real/full prediction is "next_token_residual").
+
+    concept_override, if given, is (concept_ids, value): the model's own "concepts" prediction is
+    computed fresh from "input" (identical to the unclamped path below) and then patched at those
+    indices to the given value, before being fed back in as "concepts" evidence for query_name.
+    Every other concept keeps tracking its own naturally-evolving per-step prediction instead of
+    being frozen to an externally-constructed vector -- training never clamps anything but the
+    single concept flagged by random_intervention_ids (known_labels, with exactly that one index
+    overridden; see ConceptResidualMixin.step()'s intervened_labels_1/0 and
+    LightningLM.run_intervention_eval), so letting every other dimension evolve naturally is what
+    stays in-distribution here. concept_ids is usually a single-element list (one concept); a
+    multi-element list sums several concepts' forced probabilities for a group/cluster
+    intervention (see LightningLM.run_group_intervention_eval) -- unlike the single-concept case,
+    that combination has no training precedent of its own, each index individually does.
+    """
+    if concept_override is None:
+        return inference.query(query=[query_name], evidence={"input": x})
+    concept_ids, value = concept_override
+    concepts_out = inference.query(query=["concepts"], evidence={"input": x})
+    c_probs = torch.sigmoid(concepts_out.logits["concepts"].tensor).clone()
+    c_probs[..., concept_ids] = value
+    return inference.query(
+        query=[query_name], evidence={"input": x, "concepts": c_probs}
+    )
+
+
 class LM(nn.Module, ABC):
     """Language model interface."""
+
+    #: PGM node generate() reads its output from -- "next_token" for every model except
+    #: ConceptResidualMixin, which overrides this to "next_token_residual" (its real/full
+    #: prediction; plain "next_token" there is only the concept-only ablation head).
+    generation_query: str = "next_token"
+
+    #: Whether "concepts" logits already aggregate evidence over time (e.g.
+    #: ConceptSmoothedResidualMixin's CausalEMA) rather than being an independent per-token
+    #: reading. LightningLM._pick_present_concept uses this to decide whether an additional
+    #: soft-OR aggregation over the sequence is needed, or would double-count evidence the model
+    #: already folded in.
+    concept_logits_are_temporally_aggregated: bool = False
 
     def __init__(
         self,

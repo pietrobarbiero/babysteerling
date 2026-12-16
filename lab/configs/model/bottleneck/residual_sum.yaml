@@ -1,0 +1,12 @@
+# @package _global_
+# ICRM, with residual-path express losses / generation / intervention eval reading
+# concept-only + residual logits (what token_residual trains) instead of the residual alone.
+defaults:
+  - residual
+  - _self_
+
+bottleneck:
+  full_prediction: true
+
+model:
+  wandb_name: alm-residual_sum

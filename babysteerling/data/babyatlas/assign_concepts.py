@@ -62,17 +62,17 @@ def assign_concepts(
             concept_ids = sorted(
                 {tag_to_concept[t] for t in norm_tags if t in tag_to_concept}
             )
-            out_f.write(
-                json.dumps(
-                    {
-                        "chunk_id": next_chunk_id,
-                        "text": chunk["text"],
-                        "concept_ids": concept_ids,
-                        "source": "llm_tag",
-                    }
-                )
-                + "\n"
-            )
+            row = {
+                "chunk_id": next_chunk_id,
+                "text": chunk["text"],
+                "concept_ids": concept_ids,
+                "source": "llm_tag",
+            }
+            # block-mode rows carry these for tokenize_dataset() to regroup by parent document
+            for key in ("doc_id", "block_idx", "doc_text"):
+                if key in chunk:
+                    row[key] = chunk[key]
+            out_f.write(json.dumps(row) + "\n")
             next_chunk_id += 1
 
     print(f"Assigned concepts to {next_chunk_id} LLM-tagged chunks via tag lookup.")

@@ -1,0 +1,50 @@
+# @package _global_
+# CSM-v3 = CSM-v2 + concept predictor lr 3e-3 (own param group, same schedule). CSM-v2: prediction = head(latent) + W_c (c - c_pred) (zero unless intervened), token loss on
+# head(latent) alone, express grads only to intervened columns, predicted-concept express/inject
+# losses only (known-label ones would add W_c (known - c_pred), never seen at test time).
+# Run with steering.every_n_steps=1 (inject losses every step; model/steering loads after this).
+bottleneck:
+  bottleneck: concept_steering
+  tie_weights: true
+  express_intervened_only: true
+  latent_only_token: true
+  concept_lr: 3.0e-3
+
+model:
+  wandb_name: alm-concept_steering_v3
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      - _target_: babysteerling.loss.ConceptLoss
+      - 1.0
+    express_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    inject_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    inject_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    concept:
+      _target_: babysteerling.metric.ConceptAUC
+    causal_concept_effect:
+      _target_: babysteerling.metric.CausalConceptEffect
+    lifted_mass_effect:
+      _target_: babysteerling.metric.LiftedMassEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

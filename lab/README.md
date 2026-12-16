@@ -113,3 +113,4 @@ This runs `configs/experiment/sweep_all.yaml`, which sweeps the full backbone x 
 cartesian product. To add a new backbone or bottleneck to the sweep, add its config under
 `configs/model/backbone/` or `configs/model/bottleneck/` and add it to `sweep_all.yaml`'s
 `hydra.sweeper.params` lists -- no per-combo file needed.
+

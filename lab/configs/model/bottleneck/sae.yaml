@@ -1,0 +1,24 @@
+# @package _global_
+# Unsupervised baseline: plain LM until sae_start_step, then LM frozen and a TopK SAE trained on
+# its last-layer latent (see babysteerling.bottleneck.sae.SAEMixin).
+bottleneck:
+  bottleneck: sae
+  tie_weights: true
+  n_latents: 8192  # ~13x the concept count
+  sae_k: 32
+  sae_start_step: 4000
+  sae_lr: 1e-3  # constant, separate from the LM's cosine schedule
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    sae:
+      - _target_: babysteerling.loss.ReconstructionLoss
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

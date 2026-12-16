@@ -2,3 +2,9 @@
 backbone:
   backbone: dlm
   diff_block_len: 32
+
+# BlockCausalDLM.generate() always runs its full block-diffusion refinement over the whole
+# block_size regardless of max_new_tokens, so intervention_eval's per-row generate() x2 is very
+# slow here. Disabled for now; override with intervention_eval.enabled=true to force it.
+intervention_eval:
+  enabled: false

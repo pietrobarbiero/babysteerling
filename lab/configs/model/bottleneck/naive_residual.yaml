@@ -14,6 +14,14 @@ loss:
     token_residual:
       - _target_: babysteerling.loss.TokenLoss
       - 1.0
+    express_on:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
   metrics:
     token:
       _target_: babysteerling.metric.TokenAccuracy
@@ -25,3 +33,5 @@ loss:
       _target_: babysteerling.metric.CausalConceptEffect
     causal_concept_effect_concept:
       _target_: babysteerling.metric.CausalConceptEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

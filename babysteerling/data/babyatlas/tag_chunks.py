@@ -9,12 +9,14 @@ short enough that one document = one chunk. Corpus, delimiter, and prompt are al
 see experiments/configs/corpus/ for how a Hydra caller picks them.
 """
 
+import hashlib
 import json
 import os
 import random
 import re
 
 import torch
+from tokenizers import Tokenizer
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_PROMPT_TEMPLATE = (
@@ -22,6 +24,18 @@ DEFAULT_PROMPT_TEMPLATE = (
     "its characters, setting, theme or moral, plot events, and tone. "
     "Respond with ONLY a JSON array of short lowercase tag strings, no other text.\n\n"
     "Story:\n{document}\n\nTags:"
+)
+
+BLOCK_PROMPT_TEMPLATE = (
+    "Read the following short excerpt from a children's story and list 1 to 5 free-form tags "
+    "describing whatever characters, setting, theme, plot event, or tone are evidenced within "
+    "it. If the excerpt is too generic/transitional to support any specific tag, respond with "
+    "an empty JSON array. Respond with ONLY a JSON array of short lowercase tag strings, no "
+    "other text.\n\nExcerpt:\n{excerpt}\n\nTags:"
+    # no full-document context: (1) repeating the whole document in every one of its blocks'
+    # prompts blew up total prompt-token volume at real corpus scale (confirmed: this alone made
+    # the full 5000-doc run impractically slow), and (2) the small-scale prototype had already
+    # found that context leaked the story's overall themes into every block's tags anyway
 )
 
 
@@ -73,8 +87,11 @@ def load_documents(input_path, num_documents, delimiter="<|endoftext|>", seed=13
     return reservoir
 
 
-def parse_tags(output_text):
-    """Pull the JSON array of tags out of a (possibly noisy) LLM completion."""
+def parse_tags(output_text, allow_empty=False):
+    """Pull the JSON array of tags out of a (possibly noisy) LLM completion. allow_empty=True
+    (block mode) treats a successfully-parsed empty array as a real "no concept here" answer,
+    not a parse failure -- doc mode keeps conflating the two, since a whole document really
+    should always have some tag."""
     match = re.search(r"\[.*\]", output_text, re.DOTALL)
     if not match:
         return None
@@ -85,7 +102,34 @@ def parse_tags(output_text):
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         return None
     tags = [t.strip().lower() for t in tags if t.strip()]
-    return tags or None
+    return tags if allow_empty else (tags or None)
+
+
+def _split_into_blocks(documents, block_len, tokenizer_path):
+    """One tagging item per token-aligned block, carrying doc_id/block_idx/doc_text so
+    tokenize_dataset() can later regroup blocks back under their parent document."""
+    bpe = Tokenizer.from_file(tokenizer_path)
+    items = []
+    for doc_id, document in enumerate(documents):
+        ids = bpe.encode(document).ids
+        for block_idx, start in enumerate(range(0, len(ids), block_len)):
+            excerpt = bpe.decode(ids[start : start + block_len])
+            items.append(
+                {
+                    "context": document,
+                    "excerpt": excerpt,
+                    "doc_id": doc_id,
+                    "block_idx": block_idx,
+                    "doc_text": document,
+                }
+            )
+    return items
+
+
+def _progress_fingerprint(**kwargs):
+    """Identifies which run a .progress file belongs to, so a config change (different
+    num_documents/seed/block_len) can't be silently resumed against a stale item list."""
+    return hashlib.sha256(json.dumps(kwargs, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def tag_chunks(
@@ -99,19 +143,25 @@ def tag_chunks(
     max_new_tokens=150,
     seed=1337,
     device=None,
+    block_len=None,
+    tokenizer_path=None,
 ):
     """Samples `num_documents` documents from `input_path`, LLM-tags each with free-form concept
-    tags, and writes one JSON line per successfully-tagged document to `output_path`.
+    tags, and writes one JSON line per successfully-tagged document (or block) to `output_path`.
 
     `prompt_template` must contain a `{document}` placeholder; override it for corpora that
     don't fit the default "children's story" framing.
 
-    Idempotent: skips if `output_path` already exists, so re-running doesn't redo LLM inference.
-    """
-    if os.path.exists(output_path):
-        print(f"Found existing {output_path}, skipping tagging.")
-        return
+    block_len (requires tokenizer_path): tags fixed-size token blocks instead of whole documents
+    -- matches the bottleneck's concept OR-aggregation block size, so ground-truth concept
+    presence is meaningful at the same granularity the model is trained/scored at, instead of
+    being asserted for an entire (possibly 1000+ token) document. Each block's row additionally
+    carries doc_id/block_idx/doc_text for tokenize_dataset() to regroup.
 
+    Resumable: a killed/interrupted run picks back up from its last completed batch (tracked in
+    a `{output_path}.progress` sidecar) instead of restarting or silently treating a truncated
+    file as complete. Idempotent: skips entirely once every item is tagged.
+    """
     device = device or (
         "cuda"
         if torch.cuda.is_available()
@@ -123,6 +173,35 @@ def tag_chunks(
         input_path, num_documents, delimiter=document_delimiter, seed=seed
     )
     print(f"Sampled {len(documents)} documents.")
+
+    if block_len is not None:
+        items = _split_into_blocks(documents, block_len, tokenizer_path)
+        prompt_template = BLOCK_PROMPT_TEMPLATE
+        print(f"Split into {len(items)} blocks of <= {block_len} tokens.")
+    else:
+        items = [{"context": d, "excerpt": d} for d in documents]
+
+    progress_path = output_path + ".progress"
+    fingerprint = _progress_fingerprint(
+        num_documents=num_documents, seed=seed, block_len=block_len,
+        document_delimiter=document_delimiter, n_items=len(items),
+    )
+    start_idx = 0
+    if os.path.exists(progress_path):
+        with open(progress_path) as f:
+            saved = json.load(f)
+        if saved.get("fingerprint") == fingerprint:
+            start_idx = saved["n_done"]
+        else:
+            print("Progress file doesn't match these run parameters, starting over.")
+
+    if start_idx == 0 and os.path.exists(output_path):
+        os.remove(output_path)
+    if start_idx >= len(items):
+        print(f"Found existing {output_path}, already fully tagged, skipping.")
+        return
+    if start_idx > 0:
+        print(f"Resuming from item {start_idx}/{len(items)}.")
 
     print(f"Loading {model_name} on {device}...")
     dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
@@ -137,22 +216,24 @@ def tag_chunks(
 
     num_failed = 0
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as out_f:
-        for batch_start in range(0, len(documents), batch_size):
-            batch = documents[batch_start : batch_start + batch_size]
-            # build one chat-formatted prompt per document, batched for throughput
+    with open(output_path, "a" if start_idx > 0 else "w", encoding="utf-8") as out_f:
+        for batch_start in range(start_idx, len(items), batch_size):
+            batch = items[batch_start : batch_start + batch_size]
+            # build one chat-formatted prompt per item, batched for throughput
             prompts = [
                 tok.apply_chat_template(
                     [
                         {
                             "role": "user",
-                            "content": prompt_template.format(document=document),
+                            "content": prompt_template.format(
+                                document=item["context"], excerpt=item["excerpt"]
+                            ),
                         }
                     ],
                     tokenize=False,
                     add_generation_prompt=True,
                 )
-                for document in batch
+                for item in batch
             ]
             inputs = tok(
                 prompts, return_tensors="pt", padding=True, truncation=True
@@ -170,23 +251,26 @@ def tag_chunks(
             new_tokens = output_ids[:, inputs["input_ids"].shape[1] :]
             completions = tok.batch_decode(new_tokens, skip_special_tokens=True)
 
-            for i, (document, completion) in enumerate(zip(batch, completions)):
-                tags = parse_tags(completion)
+            for i, (item, completion) in enumerate(zip(batch, completions)):
+                tags = parse_tags(completion, allow_empty=block_len is not None)
                 if tags is None:
                     num_failed += 1
                     continue
                 chunk_id = batch_start + i
-                out_f.write(
-                    json.dumps({"chunk_id": chunk_id, "text": document, "tags": tags})
-                    + "\n"
-                )
+                row = {"chunk_id": chunk_id, "text": item["excerpt"], "tags": tags}
+                if "doc_id" in item:
+                    row.update(
+                        doc_id=item["doc_id"],
+                        block_idx=item["block_idx"],
+                        doc_text=item["doc_text"],
+                    )
+                out_f.write(json.dumps(row) + "\n")
+            out_f.flush()
 
-            print(
-                f"Tagged {min(batch_start + batch_size, len(documents))}/{len(documents)} documents "
-                f"({num_failed} failed so far)"
-            )
+            n_done = min(batch_start + batch_size, len(items))
+            with open(progress_path, "w") as pf:
+                json.dump({"n_done": n_done, "fingerprint": fingerprint}, pf)
+            print(f"Tagged {n_done}/{len(items)} items ({num_failed} failed so far)")
 
-    print(
-        f"Done. {num_failed}/{len(documents)} documents failed to parse and were skipped."
-    )
+    print(f"Done. {num_failed}/{len(items) - start_idx} items failed to parse and were skipped.")
     print(f"Wrote tags to {output_path}")

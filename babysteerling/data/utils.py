@@ -10,6 +10,7 @@ import bisect
 import json
 import os
 
+import numpy as np
 import torch
 from tokenizers import Tokenizer
 
@@ -254,6 +255,29 @@ def load_lifted_token_prototypes(data_dir, concept_ids, top_k=5):
         len(LIFTED_VALUE_ORDER), n, top_k
     )
     return tensor.permute(1, 0, 2).contiguous()  # [n, 2, top_k]
+
+
+def load_concept_label_embeddings(
+    data_dir, concept_ids, filename="concept_label_embeddings.npy"
+):
+    """Loads each concept's label embedding (babysteerling.data.babyatlas.embed_concept_labels),
+    for eval-time semantic grouping of related concepts (see
+    trainer.LightningLM.run_group_intervention_eval). Already L2-normalized, so a dot product is
+    a cosine similarity.
+
+    concept_ids: each output row's on-disk concept id, in order -- pass
+    [c['orig_concept_id'] for c in concepts] (see filter_concepts_by_lifted_tokens), same
+    convention as load_concept_prototype_tokens/load_lifted_token_prototypes.
+
+    Returns a float32 tensor [len(concept_ids), dim], or None if the file doesn't exist (a
+    dataset built before this step), so callers that don't need concept grouping never have to
+    check.
+    """
+    path = os.path.join(data_dir, filename)
+    if not os.path.exists(path):
+        return None
+    embeddings = np.load(path)
+    return torch.from_numpy(embeddings[concept_ids]).float()
 
 
 def overlapping_docs(doc_records, doc_starts, window_start, window_end):

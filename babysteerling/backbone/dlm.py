@@ -9,7 +9,7 @@ from torch_concepts.nn import ParametricCPD, BayesianNetwork, BaseInference
 
 from .. import diffusion
 from ..diffusion import build_block_causal_mask
-from .lm import DLM
+from .lm import DLM, query_next_token
 from ..loss import NullLoss
 from ..metric import NullMetric
 from ..nn.predictor import LinearEmbeddingToConcept
@@ -35,6 +35,7 @@ class BlockCausalDLM(DLM):
         tie_weights: bool = True,
         token_loss: nn.Module | None = None,
         token_metric: nn.Module | None = None,
+        perplexity_metric: nn.Module | None = None,
         **kwargs,
     ):
 
@@ -60,6 +61,7 @@ class BlockCausalDLM(DLM):
 
         self.token_loss = token_loss or NullLoss()
         self.token_metric = token_metric or NullMetric()
+        self.perplexity_metric = perplexity_metric or NullMetric()
         self.tie_weights = tie_weights
         tied_embedding = (
             self.tokens_to_embedding.token_embedding_table.weight
@@ -111,7 +113,7 @@ class BlockCausalDLM(DLM):
 
     @property
     def metrics(self) -> dict:
-        return {"token": self.token_metric}
+        return {"token": self.token_metric, "perplexity": self.perplexity_metric}
 
     def step(self, batch: dict, *args, **kwargs) -> dict[str, torch.Tensor]:
         """Diffusive step: executes sequence corruption prior to forward pass."""
@@ -124,6 +126,9 @@ class BlockCausalDLM(DLM):
 
         if not self.training:
             self.token_metric.update(
+                prediction=output.logits["next_token"], target=batch["targets"]
+            )
+            self.perplexity_metric.update(
                 prediction=output.logits["next_token"], target=batch["targets"]
             )
 
@@ -141,21 +146,34 @@ class BlockCausalDLM(DLM):
     def generate(
         self,
         batch_size: int = 1,
+        prompt: torch.Tensor | None = None,
         max_new_tokens: int = 200,
         temperature: float = 0.8,
         top_k: int | None = 50,
         gen_steps: int | None = None,
+        concept_override: tuple[list[int], float] | None = None,
         **kwargs,
     ):
+        """concept_override, if given, is (concept_ids, value) -- see query_next_token(). Only
+        row 0 is ever filled in below (see still_masked/block_logits), so prompt/concept_override
+        are meant for batch_size=1 (or a prompt with a single row) -- an unrelated, pre-existing
+        limitation of this block-diffusion loop, not something this change attempts to fix."""
         device = next(self.parameters()).device
         was_training = self.training
         self.eval()
 
         # set seq_len to self.block_size so x matches the 256x256 attention mask shape
         seq_len = self.block_size
+        if prompt is not None:
+            batch_size = prompt.shape[0]
         x = torch.full(
             (batch_size, seq_len), self.mask_token_id, dtype=torch.long, device=device
         )
+        prompt_len = 0
+        if prompt is not None:
+            prompt = prompt.to(device)
+            prompt_len = prompt.shape[1]
+            x[:, :prompt_len] = prompt
 
         # Clean integer division since seq_len (self.block_size) is guaranteed divisible by diff_block_len
         num_blocks = seq_len // self.diff_block_len
@@ -174,10 +192,13 @@ class BlockCausalDLM(DLM):
                     break
 
                 x_emb = self.tokens_to_embedding(x)
-                out = self.inference.query(
-                    query=["next_token"], evidence={"input": x_emb}
+                out = query_next_token(
+                    self.inference,
+                    x_emb,
+                    query_name=self.generation_query,
+                    concept_override=concept_override,
                 )
-                block_logits = out.logits["next_token"][0, lo:hi] / temperature
+                block_logits = out.logits[self.generation_query][0, lo:hi] / temperature
                 block_logits[:, self.mask_token_id] = float("-inf")
 
                 probs = F.softmax(block_logits, dim=-1)
@@ -205,5 +226,5 @@ class BlockCausalDLM(DLM):
         if was_training:
             self.train()
 
-        # Slice output back to requested max_new_tokens before returning list
-        return x[0, :max_new_tokens].tolist()
+        # Slice output back to prompt (if any) + requested max_new_tokens before returning list
+        return x[0, : prompt_len + max_new_tokens].tolist()

@@ -59,7 +59,13 @@ class TokenLoss(nn.Module):
 
 
 class ConceptLoss(nn.Module):
-    """Document-level soft-OR loss over predicted known concepts."""
+    """Soft-OR loss over predicted known concepts, aggregated within fixed-size blocks (not the
+    whole, possibly document-length span) so evidence from a long span can't saturate log_p_any
+    toward 1 regardless of whether the concept is really there."""
+
+    def __init__(self, block_len: int = 32):
+        super().__init__()
+        self.block_len = block_len
 
     def forward(
         self,
@@ -78,55 +84,95 @@ class ConceptLoss(nn.Module):
 
         for batch_idx, tok_start, tok_end, concept_ids in doc_spans:
             if mask is not None:
-                # Logits for MASKED tokens only [n_masked, n]; skip spans with none masked
                 span_mask = mask[batch_idx, tok_start:tok_end]
                 if not span_mask.any():
                     continue
                 z_span = concept_logits[batch_idx, tok_start:tok_end, :][span_mask]
             else:
-                # Span logits shape: [doc_len, n]
-                z_span = concept_logits[batch_idx, tok_start:tok_end, :]
+                z_span = concept_logits[batch_idx, tok_start:tok_end, :]  # [span_len, n]
 
-            # log P(concept absent) = sum over tokens of -softplus(z_i)
-            # strictly negative for all unconstrained logits z_i
-            doc_len = z_span.shape[0]
-            # Scaling softplus sum by length (or sqrt(length)) prevents long spans from dominating
-            log_p_none = -F.softplus(z_span).sum(dim=0) / (doc_len**0.5)
-
-            # Ensure log_p_none is strictly negative (<= -1e-7) so exp(log_p_none) < 1.0,
-            # preventing log1p(-1.0) = log(0)
-            log_p_none_safe = log_p_none.clamp(max=-1e-7)
-
-            # log P(concept present somewhere in span) = log(1 - P(none))
-            log_p_any = torch.log1p(-torch.exp(log_p_none_safe))  # shape: [n]
-
-            y = concept_logits.new_zeros(n)  # multi-hot ground truth label
+            y = concept_logits.new_zeros(n)
             y[concept_ids] = 1.0
-
             pos_mask = y == 1.0
             neg_mask = y == 0.0
 
-            # Average per positive concept
-            pos_loss = (
-                -log_p_any[pos_mask].mean()
-                if pos_mask.any()
-                else concept_logits.new_tensor(0.0)
-            )
+            pos_losses, neg_losses = [], []
+            for block_start in range(0, z_span.shape[0], self.block_len):
+                z_block = z_span[block_start : block_start + self.block_len]
+                log_p_none = -F.softplus(z_block).sum(dim=0)
+                log_p_none_safe = log_p_none.clamp(max=-1e-7)
+                log_p_any = torch.log1p(-torch.exp(log_p_none_safe))
+                if pos_mask.any():
+                    pos_losses.append(-log_p_any[pos_mask].mean())
+                if neg_mask.any():
+                    neg_losses.append(-log_p_none[neg_mask].mean())
 
-            # Average per negative concept
-            neg_loss = (
-                -log_p_none[neg_mask].mean()
-                if neg_mask.any()
-                else concept_logits.new_tensor(0.0)
-            )
-
-            # Each group contributes equally (1:1 weight) regardless of how sparse y is
+            pos_loss = torch.stack(pos_losses).mean() if pos_losses else concept_logits.new_tensor(0.0)
+            neg_loss = torch.stack(neg_losses).mean() if neg_losses else concept_logits.new_tensor(0.0)
             total = total + (pos_loss + neg_loss)
             valid_spans += 1
 
-        # Non-diffusion: every span counts (valid_spans == len(doc_spans), none skipped).
-        # Diffusion: only spans with masked tokens count; max(,1) guards an all-skipped batch.
         return total / (len(doc_spans) if mask is None else max(valid_spans, 1))
+
+
+class SmoothedConceptLoss(nn.Module):
+    """Plain per-position BCE against known_labels -- for a concept predictor whose logits are
+    already temporally smoothed (see nn.encoder.CausalEMA) before this loss ever sees them, so
+    there's no token-level aggregation left to do here: known_labels is already uniform across
+    a document's span (the same tensor ConceptLoss's soft-OR aggregates per span), and the
+    smoothed prediction is the same quantity at the same granularity. No doc_spans needed.
+    """
+
+    def forward(
+        self,
+        concept_logits: torch.Tensor,
+        known_labels: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if concept_logits is None:
+            return torch.tensor(0.0)
+
+        if mask is None:
+            return F.binary_cross_entropy_with_logits(concept_logits, known_labels)
+
+        if mask.sum() == 0:
+            return torch.tensor(0.0, device=concept_logits.device)
+        return F.binary_cross_entropy_with_logits(
+            concept_logits[mask], known_labels[mask]
+        )
+
+
+class BlockConceptLoss(nn.Module):
+    """Plain BCE between block-level concept logits and block-level ground truth -- both sides
+    are already at the same (block) granularity (see BlockMeanPoolToConcept and
+    ConceptBlockResidualMixin.step()), so unlike ConceptLoss there's no per-token-to-doc-span
+    soft-OR aggregation to do here. Pos/neg averaged like ConceptLoss, since lifted-token hits
+    are sparser per block than doc-level known_labels.
+    """
+
+    def forward(
+        self,
+        concept_logits: torch.Tensor,
+        known_labels: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if concept_logits is None:
+            return torch.tensor(0.0)
+        if mask is not None:
+            if mask.sum() == 0:
+                return torch.tensor(0.0, device=concept_logits.device)
+            concept_logits = concept_logits[mask]
+            known_labels = known_labels[mask]
+
+        bce = F.binary_cross_entropy_with_logits(
+            concept_logits, known_labels, reduction="none"
+        )
+        pos_mask = known_labels == 1.0
+        neg_mask = known_labels == 0.0
+
+        pos_loss = bce[pos_mask].mean() if pos_mask.any() else concept_logits.new_tensor(0.0)
+        neg_loss = bce[neg_mask].mean() if neg_mask.any() else concept_logits.new_tensor(0.0)
+        return pos_loss + neg_loss
 
 
 class ReconstructionLoss(nn.Module):
@@ -215,11 +261,15 @@ class RespondLoss(nn.Module):
 
 
 class ExpressLoss(nn.Module):
-    """Eq. 32: Pushes the model's output token distribution toward the concept's lifted tokens at attributed positions."""
+    """Eq. 32: Pushes the model's output token distribution toward (target=1, the default --
+    encourage) or away from (target=0 -- discourage) the concept's lifted tokens at attributed
+    positions. BCE on the aggregate lifted-token probability mass against a constant target;
+    target=1 reduces to the original -log(mass) exactly."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1e-6, target: float = 1.0):
         super().__init__()
         self.eps = eps
+        self.target = target
 
     def forward(
         self,
@@ -236,7 +286,12 @@ class ExpressLoss(nn.Module):
             return torch.tensor(0.0, device=next_token_logits.device)
 
         probs = F.softmax(next_token_logits, dim=-1)  # shape: [B, T, vocab]
+        # lifted_token_ids is [B, 1, num_lifted] (batch["lifted_tokens_intervention_ids"] --
+        # one fixed list per batch row; the middle singleton dim is what lets take_along_dim
+        # broadcast it over T).
         mass = torch.take_along_dim(probs, lifted_token_ids.long(), dim=-1).sum(
             dim=-1
         )  # shape: [B, T]
-        return -torch.log(mass[position_mask].clamp(self.eps, 1.0)).mean()
+        mass = mass[position_mask].clamp(self.eps, 1.0 - self.eps)
+        target = torch.full_like(mass, self.target)
+        return F.binary_cross_entropy(mass, target)

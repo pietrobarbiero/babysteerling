@@ -1,0 +1,61 @@
+# @package _global_
+# CSM-v6 = CSM-v5 trained with the fixed loader (lifted lists keyed by renumbered concept id; position_mask = the
+# target concept's own lifted tokens). Same config otherwise; the separate name gives it its own config hash.
+# CSM-v5 = CSM-v4 without the cancellation: prediction = head(latent + MLP(latent)) + W_c c_pred, token loss on
+# head(latent + MLP(latent)) + (W_c c_pred).detach() (W_c never trained by it).
+# No express_off: c_j = 0 removes W_c[:, j] c_j entirely, so it has no gradient to W_c.
+# CSM-v4 = CSM-v3 + inject losses train K only, W_c also trained by token loss over the detached LM
+# (in-context lift, as CRM), concept loss reaches the backbone scaled by 0.05. CSM-v3 = v2 + concept lr 3e-3. CSM-v2: prediction = head(latent) + W_c (c - c_pred) (zero unless intervened), token loss on
+# head(latent) alone, express grads only to intervened columns, predicted-concept express/inject
+# losses only (known-label ones would add W_c (known - c_pred), never seen at test time).
+# Run with steering.every_n_steps=1 (inject losses every step; model/steering loads after this).
+bottleneck:
+  bottleneck: concept_steering
+  tie_weights: true
+  express_intervened_only: true
+  latent_only_token: false
+  concept_lr: 3.0e-3
+  inject_k_only: true
+  concept_grad_scale: 0.05
+  residual_mlp: true
+
+model:
+  wandb_name: alm-concept_steering_v6
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    token_concept:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      - _target_: babysteerling.loss.ConceptLoss
+      - 1.0
+    express_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    inject_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    inject_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    token_concept:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      _target_: babysteerling.metric.ConceptAUC
+    causal_concept_effect:
+      _target_: babysteerling.metric.CausalConceptEffect
+    lifted_mass_effect:
+      _target_: babysteerling.metric.LiftedMassEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

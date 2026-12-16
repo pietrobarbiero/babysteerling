@@ -12,8 +12,13 @@ loss:
     concept:
       - _target_: babysteerling.loss.ConceptLoss
       - 1.0
-    steering:
+    express_on:
       - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
       - 1.0
   metrics:
     token:
@@ -22,3 +27,5 @@ loss:
       _target_: babysteerling.metric.ConceptAUC
     causal_concept_effect:
       _target_: babysteerling.metric.CausalConceptEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

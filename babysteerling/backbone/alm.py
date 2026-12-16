@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from torch_concepts import ConceptVariable
 from torch_concepts.nn import ParametricCPD, BayesianNetwork, BaseInference
 
-from .lm import LM
+from .lm import LM, query_next_token
 from ..loss import NullLoss
 from ..metric import NullMetric
 from ..nn.predictor import LinearEmbeddingToConcept
@@ -30,6 +30,7 @@ class ALM(LM):
         inference_kwargs: dict | None = None,
         token_loss: nn.Module | None = None,
         token_metric: nn.Module | None = None,
+        perplexity_metric: nn.Module | None = None,
         **kwargs,
     ):
         super().__init__(
@@ -44,6 +45,7 @@ class ALM(LM):
         )
         self.token_loss = token_loss or NullLoss()
         self.token_metric = token_metric or NullMetric()
+        self.perplexity_metric = perplexity_metric or NullMetric()
         self.tie_weights = tie_weights
         tied_embedding = (
             self.tokens_to_embedding.token_embedding_table.weight
@@ -84,7 +86,7 @@ class ALM(LM):
 
     @property
     def metrics(self) -> dict:
-        return {"token": self.token_metric}
+        return {"token": self.token_metric, "perplexity": self.perplexity_metric}
 
     def step(self, batch: dict, **kwargs) -> dict[str, torch.Tensor]:
         x, extras = self.prepare_input(batch)
@@ -96,6 +98,9 @@ class ALM(LM):
 
         if not self.training:
             self.token_metric.update(
+                prediction=output.logits["next_token"], target=batch["targets"]
+            )
+            self.perplexity_metric.update(
                 prediction=output.logits["next_token"], target=batch["targets"]
             )
 
@@ -117,9 +122,11 @@ class ALM(LM):
         max_new_tokens: int = 200,
         temperature: float = 0.8,
         top_k: int | None = 50,
+        concept_override: tuple[list[int], float] | None = None,
         **kwargs,
     ):
-        """Autoregressive sampling, one token at a time, cropping context to block_size."""
+        """Autoregressive sampling, one token at a time, cropping context to block_size.
+        concept_override, if given, is (concept_ids, value) -- see query_next_token()."""
         device = next(self.parameters()).device
         was_training = self.training
         self.eval()
@@ -133,8 +140,13 @@ class ALM(LM):
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.block_size :]
             x = self.tokens_to_embedding(idx_cond)
-            out = self.inference.query(query=["next_token"], evidence={"input": x})
-            logits = out.logits["next_token"][:, -1, :] / temperature
+            out = query_next_token(
+                self.inference,
+                x,
+                query_name=self.generation_query,
+                concept_override=concept_override,
+            )
+            logits = out.logits[self.generation_query][:, -1, :] / temperature
 
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))

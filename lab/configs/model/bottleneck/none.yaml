@@ -10,3 +10,5 @@ loss:
   metrics:
     token:
       _target_: babysteerling.metric.TokenAccuracy
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

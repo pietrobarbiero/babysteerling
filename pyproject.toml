@@ -25,6 +25,8 @@ atlas = [
     "sentence-transformers",
     "scikit-learn",
     "accelerate",
+    "requests", # lab/judge_interventions.py's provider=gemini path + filter_lifted_tokens.py's Ollama call (plain REST, no SDK)
+    "google-genai", # lab/judge_interventions.py's provider=gemini_live path (Live API/WebSocket)
 ]
 
 [project.urls]

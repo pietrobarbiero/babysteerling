@@ -32,3 +32,5 @@ loss:
       _target_: babysteerling.metric.ConceptAUC
     causal_concept_effect:
       _target_: babysteerling.metric.CausalConceptEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity

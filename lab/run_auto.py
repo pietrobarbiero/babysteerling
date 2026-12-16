@@ -2,6 +2,7 @@ import csv
 import hashlib
 import json
 import os
+import random
 
 import hydra
 import pytorch_lightning as pl
@@ -34,6 +35,11 @@ def build_loss_kwargs(loss_cfg) -> dict:
 @hydra.main(config_path="configs", config_name="config", version_base=None)
 def main(cfg: DictConfig):
     torch.manual_seed(cfg.seed)
+    # ConceptDataset.__getitem__ picks each window's random_intervention_id via Python's stdlib
+    # random module (steering.sample_steering_target), which torch.manual_seed doesn't touch --
+    # every separate process otherwise gets a different (OS-entropy) sequence, so the same
+    # validation window gets a different intervened concept in different runs/models.
+    random.seed(cfg.seed)
 
     # 1. Device resolution
     device = (
@@ -51,9 +57,24 @@ def main(cfg: DictConfig):
         device = "cpu"
 
     # 2. Setup logging and checkpointing
-    # Compute a hash of the config (excluding wandb) to uniquely identify this run's configuration
+    # Compute a hash of the config (excluding wandb) to uniquely identify this run's configuration.
+    # loss.metrics and most of intervention_eval are excluded: both are eval-only (never affect
+    # gradients), so adding/changing one shouldn't invalidate an already-trained checkpoint and
+    # force a retrain. group_similarity_threshold/group_max_cluster_size are the exception: they
+    # also drive ConceptResidualMixin.step()'s group-forced intervention_mask (training
+    # supervision, not just run_group_intervention_eval), so they must stay in the hash.
     config_dict = OmegaConf.to_container(cfg, resolve=True)
     hash_payload = {k: v for k, v in config_dict.items() if k != "wandb"}
+    if "intervention_eval" in hash_payload:
+        hash_payload["intervention_eval"] = {
+            k: v
+            for k, v in hash_payload["intervention_eval"].items()
+            if k in ("group_similarity_threshold", "group_max_cluster_size")
+        }
+    if "loss" in hash_payload:
+        hash_payload["loss"] = {
+            k: v for k, v in hash_payload["loss"].items() if k != "metrics"
+        }
     config_hash = hashlib.sha256(
         json.dumps(hash_payload, sort_keys=True).encode()
     ).hexdigest()[:16]
@@ -82,6 +103,7 @@ def main(cfg: DictConfig):
         min_lifted_tokens=cfg.data.min_lifted_tokens,
         pin_memory=cfg.data.pin_memory,
         train_val_split=cfg.data.train_val_split,
+        vocab_size=vocab_size,
     )
     dm.setup("fit")
 
@@ -97,6 +119,11 @@ def main(cfg: DictConfig):
         "steering_every_n_steps": cfg.steering.every_n_steps,
         "inj_layer": cfg.steering.inj_layer,
         "tau": cfg.steering.tau,
+        # Reuses intervention_eval's own group-clustering thresholds so training's
+        # group-forced supervision matches run_group_intervention_eval's grouping exactly.
+        "concept_label_embeddings": dm.concept_label_embeddings,
+        "group_similarity_threshold": cfg.intervention_eval.group_similarity_threshold,
+        "group_max_cluster_size": cfg.intervention_eval.group_max_cluster_size,
     }
     loss_kwargs = build_loss_kwargs(cfg.loss) if "loss" in cfg else {}
     model = instantiate(
@@ -202,6 +229,99 @@ def main(cfg: DictConfig):
                     f,
                 )
             print(f"[Report] Wrote concept top-k heatmap data to: {heatmap_path}\n")
+
+        # Concept-intervention generation eval: baseline vs. concept-shifted continuation
+        if cfg.intervention_eval.enabled:
+            samples, perplexities, lifted_freqs = pl_model.run_intervention_eval(
+                dm,
+                decode,
+                tok,
+                incipits=cfg.intervention_eval.incipits,
+                n_samples=cfg.intervention_eval.n_samples,
+                max_new_tokens=cfg.intervention_eval.max_new_tokens,
+                temperature=cfg.training.gen_temperature,
+                top_k=cfg.training.gen_top_k,
+            )
+            if samples:
+                samples_path = os.path.join(run_ckpt_dir, "intervention_samples.jsonl")
+                with open(samples_path, "w") as f:
+                    for row in samples:
+                        f.write(json.dumps(row) + "\n")
+                print(f"[Report] Wrote intervention samples to: {samples_path}\n")
+
+                ppl_path = os.path.join(run_ckpt_dir, "intervention_perplexity.csv")
+                with open(ppl_path, "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=["sample_idx", "variant", "perplexity"]
+                    )
+                    writer.writeheader()
+                    writer.writerows(perplexities)
+                print(f"[Report] Wrote intervention perplexities to: {ppl_path}\n")
+
+                lifted_freq_path = os.path.join(
+                    run_ckpt_dir, "intervention_lifted_freq.csv"
+                )
+                with open(lifted_freq_path, "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=["sample_idx", "variant", "lifted_freq"]
+                    )
+                    writer.writeheader()
+                    writer.writerows(lifted_freqs)
+                print(
+                    f"[Report] Wrote intervention lifted-token frequencies to: {lifted_freq_path}\n"
+                )
+
+            # Group-concept intervention: forces a whole cluster of semantically-related
+            # concepts (by label embedding) on/off together -- a different, weaker claim
+            # (steering toward a theme) than the single-concept result above, reported
+            # separately. No-op for datasets without concept_label_embeddings.npy.
+            group_rows, group_perplexities = pl_model.run_group_intervention_eval(
+                dm,
+                decode,
+                tok,
+                incipits=cfg.intervention_eval.incipits,
+                n_samples=cfg.intervention_eval.n_samples,
+                max_new_tokens=cfg.intervention_eval.max_new_tokens,
+                temperature=cfg.training.gen_temperature,
+                top_k=cfg.training.gen_top_k,
+                similarity_threshold=cfg.intervention_eval.group_similarity_threshold,
+                max_cluster_size=cfg.intervention_eval.group_max_cluster_size,
+            )
+            if group_rows:
+                group_path = os.path.join(
+                    run_ckpt_dir, "group_intervention_lifted_freq.csv"
+                )
+                with open(group_path, "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f,
+                        fieldnames=[
+                            "sample_idx",
+                            "anchor_concept_id",
+                            "anchor_concept_label",
+                            "cluster_labels",
+                            "variant",
+                            "lifted_freq",
+                        ],
+                    )
+                    writer.writeheader()
+                    for row in group_rows:
+                        writer.writerow({**row, "cluster_labels": json.dumps(row["cluster_labels"])})
+                print(
+                    f"[Report] Wrote group-intervention lifted-token frequencies to: {group_path}\n"
+                )
+
+                group_ppl_path = os.path.join(
+                    run_ckpt_dir, "group_intervention_perplexity.csv"
+                )
+                with open(group_ppl_path, "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=["sample_idx", "variant", "perplexity"]
+                    )
+                    writer.writeheader()
+                    writer.writerows(group_perplexities)
+                print(
+                    f"[Report] Wrote group-intervention perplexities to: {group_ppl_path}\n"
+                )
     finally:
         wandb.finish()
 

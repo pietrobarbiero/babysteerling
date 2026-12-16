@@ -96,9 +96,13 @@ class InterventionModule(nn.Module):
 def steered(model, direction, gamma, inj_layer):
     """Temporarily wraps model.backbone.blocks[inj_layer:] so every position gets the
     AddDirectionStrategy injection (Eq. 18). Restores the original blocks on exit either way,
-    so it's safe to use inside eval/metric code.
+    so it's safe to use inside eval/metric code. inj_layer may be negative (standard Python
+    indexing, e.g. -1 = last block only) -- useful since injecting at every layer from a small
+    positive inj_layer compounds the perturbation once per remaining layer.
     """
     blocks = model.backbone.blocks
+    if inj_layer < 0:
+        inj_layer += len(blocks)
     layer_ids = range(inj_layer, len(blocks))
     originals = {i: blocks[i] for i in layer_ids}
     try:

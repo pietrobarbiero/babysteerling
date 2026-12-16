@@ -49,6 +49,17 @@ def parse_json_object(output_text):
     return obj
 
 
+def _mean_pairwise_cosine(embeddings):
+    """Average cosine similarity between every pair of a cluster's member-tag embeddings --
+    high for a tight cluster, low for a grab-bag k-means could only merge because nothing else
+    fit (validated in lab/_prototype_concept_coherence.py)."""
+    if len(embeddings) < 2:
+        return 1.0
+    sims = embeddings @ embeddings.T
+    n = len(embeddings)
+    return (sims.sum() - np.trace(sims)) / (n * (n - 1))
+
+
 class _UnionFind:
     """Tracks merge groups for the near-duplicate concept dedup below."""
 
@@ -72,7 +83,8 @@ def build_concepts(
     output_path,
     embed_model_name="all-MiniLM-L6-v2",
     label_model_name="Qwen/Qwen2.5-1.5B-Instruct",
-    k=150,
+    k=None,
+    target_tags_per_cluster=20,
     min_cluster_size=3,
     tags_per_label_prompt=15,
     dedup_threshold=0.9,
@@ -81,12 +93,22 @@ def build_concepts(
     seed=1337,
     device=None,
     label_prompt_template=DEFAULT_LABEL_PROMPT_TEMPLATE,
+    coherence_threshold=0.3,
 ):
     """Clusters the raw tags from tag_chunks() into a canonical, human-labeled, deduplicated
     concept library, written as JSON to `output_path`.
 
+    k=None (default) auto-sizes k = unique_tags / target_tags_per_cluster: a fixed k=150 that
+    was tuned for whole-document tags leaves giant, incoherent catch-all clusters once tags come
+    from much smaller/more numerous blocks (see lab/_prototype_concept_coherence.py, which
+    validated target_tags_per_cluster=20 -- the default -- against k=150's effective ~78).
+
     `label_prompt_template` must contain a `{tags}` placeholder; override it for a corpus that
     doesn't fit the default "children's stories" framing.
+
+    coherence_threshold: drops any surviving concept whose member_tags' mean pairwise cosine
+    similarity falls below this -- a semantically incoherent grab-bag k-means merged only
+    because nothing else fit, not a real shared concept (see lab/_prototype_concept_coherence.py).
 
     Idempotent: skips if `output_path` already exists.
     """
@@ -117,6 +139,8 @@ def build_concepts(
 
     unique_tags = list(tag_to_chunks.keys())
     print(f"{len(unique_tags)} unique normalized tags from {len(chunks)} chunks.")
+    if k is None:
+        k = max(10, round(len(unique_tags) / target_tags_per_cluster))
 
     print(f"Embedding tags with {embed_model_name}...")
     embedder = SentenceTransformer(embed_model_name, device=device)
@@ -246,6 +270,23 @@ def build_concepts(
         )
 
     print(f"Merged {len(raw_concepts)} clusters into {len(concepts)} concepts.")
+
+    coherent = [
+        c
+        for c in concepts
+        if _mean_pairwise_cosine(
+            embedder.encode(c["member_tags"], normalize_embeddings=True)
+        )
+        >= coherence_threshold
+    ]
+    if len(coherent) < len(concepts):
+        print(
+            f"Coherence filter dropped {len(concepts) - len(coherent)}/{len(concepts)} "
+            f"concepts (mean pairwise cosine < {coherence_threshold})."
+        )
+    for new_id, c in enumerate(coherent):
+        c["concept_id"] = new_id
+    concepts = coherent
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:

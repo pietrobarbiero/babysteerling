@@ -11,6 +11,7 @@ from omegaconf import OmegaConf
 from plot_metrics import (
     BASELINE,
     CHECKPOINTS_DIR,
+    HASH_LABELS,
     MODEL_LABELS,
     MUTED_INK,
     OUTPUT_DIR,
@@ -23,11 +24,16 @@ from plot_metrics import (
 # Each concept_topk_heatmap.json has one column per concept (~100+) -- too many to fit in a
 # paper figure. Every plot keeps only the TOP_N_CONCEPTS concepts with the strongest #1 (top-1)
 # weight, i.e. the ones with the single clearest attributed token.
-TOP_N_CONCEPTS = 20
+TOP_N_CONCEPTS = 5
 
 # How many top-k ranks (rows) to show, out of however many the JSON has (usually 10) -- ranks are
 # already ordered strongest-first, so this just keeps the first TOP_N_TOKENS of them.
 TOP_N_TOKENS = 5
+
+# Concept labels longer than this are excluded before picking the top_n_concepts by weight --
+# long multi-word labels (e.g. "Emotional Storytelling") force a deep x-axis rotation that makes
+# the figure hard to read. Falls back to the unfiltered set if too few concepts pass.
+MAX_CONCEPT_LABEL_LEN = 12
 
 # Magnitude encoding (cell color ~ weight) -> one hue, light to dark, not a rainbow. Reuses the
 # house categorical blue as the single hue so it reads as part of the same palette family.
@@ -74,6 +80,8 @@ def discover_heatmaps(checkpoints_dir: str) -> list[dict]:
 def label_model(run: dict) -> str:
     """Same model.wandb_name -> display name mapping as plot_metrics.label_run, falling back to
     the raw wandb_name (or the config hash if that's missing too) when unmapped."""
+    if run["config_hash"] in HASH_LABELS:
+        return HASH_LABELS[run["config_hash"]]
     return MODEL_LABELS.get(run["wandb_name"], run["wandb_name"] or run["config_hash"])
 
 
@@ -85,11 +93,18 @@ def _slug(text: str) -> str:
 def select_top_concepts(run: dict, top_n_concepts: int, top_n_tokens: int) -> dict:
     """Keeps the top_n_concepts concepts with the strongest #1 (top-1) weight, descending, and
     the top_n_tokens strongest ranks, then transposes to rank-rows x concept-columns (the
-    orientation this plot renders)."""
+    orientation this plot renders). Concepts are picked from the subset with a short-enough label
+    (see MAX_CONCEPT_LABEL_LEN) first, falling back to every concept if too few pass that bar --
+    a long multi-word label otherwise forces a deep, hard-to-read x-axis rotation."""
     weights = np.array(run["weights"])[
         :, :top_n_tokens
     ]  # shape: [n_concepts, top_n_tokens]
-    order = np.argsort(-weights[:, 0])[:top_n_concepts]
+    candidates = [
+        i for i, c in enumerate(run["concepts"]) if len(c) <= MAX_CONCEPT_LABEL_LEN
+    ]
+    if len(candidates) < top_n_concepts:
+        candidates = list(range(len(run["concepts"])))
+    order = sorted(candidates, key=lambda i: -weights[i, 0])[:top_n_concepts]
     tokens = run["tokens"]
     ranks = run["columns"][:top_n_tokens]
     return {
@@ -111,7 +126,7 @@ def plot_heatmap(
     rank_labels = [latex_escape(r) for r in selected["ranks"]]
 
     fig_width = max(6.0, 0.6 * len(concept_labels))
-    fig_height = 0.5 * len(rank_labels) + 1.5
+    fig_height = 0.35 * len(rank_labels) + 1.3
     fig, ax = plt.subplots(figsize=(fig_width, fig_height))
     sns.heatmap(
         weights,
@@ -119,7 +134,7 @@ def plot_heatmap(
         cmap=sns.light_palette(SEQUENTIAL_HUE, as_cmap=True),
         annot=np.array(selected["tokens"], dtype=object),
         fmt="",
-        annot_kws={"fontsize": 7, "color": PRIMARY_INK},
+        annot_kws={"fontsize": 11, "color": PRIMARY_INK},
         xticklabels=concept_labels,
         yticklabels=rank_labels,
         linewidths=2,

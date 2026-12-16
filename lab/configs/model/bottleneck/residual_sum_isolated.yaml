@@ -1,0 +1,11 @@
+# @package _global_
+# residual_sum, plus residual-path express losses no longer update the backbone (only LM losses do).
+defaults:
+  - residual_sum
+  - _self_
+
+bottleneck:
+  detach_express_latent: true
+
+model:
+  wandb_name: alm-residual_sum_isolated

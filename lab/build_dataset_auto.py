@@ -25,12 +25,14 @@ import os
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
+from tokenizers import Tokenizer
 
 from babysteerling.data.babyatlas import (
     assign_concepts,
     build_concept_prototypes,
     build_concepts,
     compute_lifted_tokens,
+    embed_concept_labels,
     tag_chunks,
     tokenize_dataset,
 )
@@ -47,6 +49,9 @@ def main(cfg: DictConfig):
     tokenizer_path = os.path.join(a.output_dir, "tokenizer.json")
     combined_tags_path = os.path.join(a.output_dir, "tags.jsonl")
     concepts_path = os.path.join(a.output_dir, "concepts.json")
+    concept_label_embeddings_path = os.path.join(
+        a.output_dir, "concept_label_embeddings.npy"
+    )
     combined_chunk_concepts_path = os.path.join(a.output_dir, "chunk_concepts.jsonl")
     tokens_path = os.path.join(a.output_dir, "steerling_tokens.pt")
     doc_records_path = os.path.join(a.output_dir, "steerling_concepts.pt")
@@ -56,13 +61,23 @@ def main(cfg: DictConfig):
     )
     prototypes_path = os.path.join(a.output_dir, "concept_prototypes.json")
 
-    # per source: download raw text, then LLM-tag it independently
-    input_paths, tags_paths = [], []
+    # download every source first, then train one shared tokenizer up front -- tag_chunks()
+    # needs real token boundaries to tag fixed-size blocks instead of whole documents
+    input_paths = []
     for source in c.sources:
         input_path = os.path.join(raw_dir, f"{source.name}.txt")
         download_corpus(source.url, input_path)
         input_paths.append(input_path)
 
+    train_tokenizer(
+        input_paths,
+        tokenizer_path,
+        vocab_size=c.tokenizer_vocab_size,
+        boundary_token=c.boundary_token,
+    )
+
+    tags_paths = []
+    for source, input_path in zip(c.sources, input_paths):
         tags_path = os.path.join(a.output_dir, f"tags_{source.name}.jsonl")
         tag_chunks(
             input_path=input_path,
@@ -74,17 +89,10 @@ def main(cfg: DictConfig):
             batch_size=a.tagging_batch_size,
             max_new_tokens=a.tagging_max_new_tokens,
             seed=a.seed,
+            block_len=a.block_len,
+            tokenizer_path=tokenizer_path,
         )
         tags_paths.append(tags_path)
-
-    # one shared tokenizer across every source, so a union dataset tokenizes consistently.
-    # boundary_token is separate from each source's own document_delimiter (see prepare.py)
-    train_tokenizer(
-        input_paths,
-        tokenizer_path,
-        vocab_size=c.tokenizer_vocab_size,
-        boundary_token=c.boundary_token,
-    )
 
     # one shared concept library, built from every source's tags combined: this is what makes
     # it a real union, not just concatenated datasets
@@ -95,6 +103,7 @@ def main(cfg: DictConfig):
         embed_model_name=a.embed_model,
         label_model_name=a.tagging_model,
         k=a.k,
+        target_tags_per_cluster=a.target_tags_per_cluster,
         min_cluster_size=a.min_cluster_size,
         tags_per_label_prompt=a.tags_per_label_prompt,
         dedup_threshold=a.dedup_threshold,
@@ -102,6 +111,12 @@ def main(cfg: DictConfig):
         max_new_tokens=a.label_max_new_tokens,
         seed=a.seed,
         label_prompt_template=a.label_prompt_template,
+        coherence_threshold=a.coherence_threshold,
+    )
+    embed_concept_labels(
+        concepts_path=concepts_path,
+        output_path=concept_label_embeddings_path,
+        embed_model_name=a.embed_model,
     )
 
     # optional (off by default, extra LLM cost): synthetic positive/negative/unrelated
@@ -145,12 +160,19 @@ def main(cfg: DictConfig):
         tokens_output_path=tokens_path,
         concepts_output_path=doc_records_path,
         boundary_token=c.boundary_token,
+        block_len=a.block_len,
     )
 
     # per-concept lifted tokens (Section 4.4): the token-level attribution babysteerling.steering
     # needs for steering-training and its ability metrics. Positive (over-represented) and
     # negative (under-represented) associations are saved to separate files -- steering only
     # consumes the positive one today, the negative file is for inspection/analysis.
+    word_start_token_ids = None
+    if a.lifted_word_start_only:
+        vocab = Tokenizer.from_file(tokenizer_path).get_vocab()
+        word_start_token_ids = {
+            tid for piece, tid in vocab.items() if piece.startswith("Ġ")
+        }
     compute_lifted_tokens(
         tokens_path=tokens_path,
         doc_records_path=doc_records_path,
@@ -159,6 +181,9 @@ def main(cfg: DictConfig):
         min_support=a.lifted_min_support,
         metric=a.lifted_metric,
         direction="positive",
+        p_value=a.lifted_p_value,
+        word_start_token_ids=word_start_token_ids,
+        specificity_reweight=a.lifted_specificity_reweight,
     )
     compute_lifted_tokens(
         tokens_path=tokens_path,
@@ -168,6 +193,9 @@ def main(cfg: DictConfig):
         min_support=a.lifted_min_support,
         metric=a.lifted_metric,
         direction="negative",
+        p_value=a.lifted_p_value,
+        word_start_token_ids=word_start_token_ids,
+        specificity_reweight=a.lifted_specificity_reweight,
     )
 
     source_names = ", ".join(s.name for s in c.sources)

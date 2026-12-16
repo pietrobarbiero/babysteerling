@@ -1,0 +1,35 @@
+# @package intervention_eval
+# Post-training diagnostic (run_auto.py, after trainer.validate()): generate a natural (no
+# override) continuation for prompts drawn randomly from `incipits`, pick a concept the model's
+# own belief judges present in it, then regenerate the same prompt with that one concept
+# suppressed (query_next_token's concept_override, forced to the crisp 0.0 known_labels uses
+# during training) to see whether suppressing it visibly removes the concept's signature tokens.
+# Mirrors causal_concept_effect_metric's own "only ever suppress a concept already present"
+# design (see steering.sample_steering_target) -- training gives no evidence the model can do
+# the reverse (inject a concept into content that doesn't have it). No-ops for models without a
+# concept bottleneck (model/bottleneck=none) -- nothing to intervene on there.
+enabled: true
+n_samples: 64 # number of (natural, suppressed) generation pairs
+max_new_tokens: 40 # tokens generated per continuation (natural and suppressed each)
+# Group-concept intervention (run_group_intervention_eval): forces a whole cluster of
+# semantically-related concepts (by concept_label_embeddings.npy cosine similarity, around a
+# single anchor concept picked the same way as the single-concept eval above) on/off together,
+# scored against the union of the whole cluster's lifted tokens -- a different, weaker claim
+# (steering toward a theme, not precise single-concept attribution) reported separately. A
+# similarity FLOOR, not a fixed count: a sweep confirmed padding a fixed-k cluster with
+# increasingly weak neighbors shrinks the on/off ratio monotonically as k grows (1.48x at a
+# single concept down to 1.20x at a fixed top-20) even as the absolute gap grows -- a
+# similarity floor keeps every included concept genuinely related.
+group_similarity_threshold: 0.6 # min cosine similarity to the anchor for inclusion
+group_max_cluster_size: 8 # safety cap only, for an anchor with unusually many close neighbors
+incipits: # fixed prompts, one sampled uniformly at random per generation pair
+  - "Once upon a time"
+  - "A long, long time ago"
+  - "Once, there was a"
+  - "Many, many years ago"
+  - "There once was a time when"
+  - "In days long past"
+  - "Once upon a very long time ago"
+  - "Long before today"
+  - "A great many years ago"
+  - "Once, in a time forgotten"

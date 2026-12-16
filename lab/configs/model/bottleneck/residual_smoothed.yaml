@@ -1,0 +1,38 @@
+# @package _global_
+# Same architecture as model/bottleneck=residual, except "concepts" is a causal EMA over the
+# per-token predictor's logits (see babysteerling.nn.encoder.CausalEMA) instead of the raw
+# per-token value -- a slowly-drifting, per-concept-learnable-rate belief rather than something
+# that can flip token to token. Concept supervision is accordingly a plain per-position BCE
+# against known_labels (SmoothedConceptLoss), not ConceptLoss's soft-OR.
+bottleneck:
+  bottleneck: residual_smoothed
+  tie_weights: true
+  concept_ema_init_beta: 0.9
+  concept_ema_kernel_size: 48
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      - _target_: babysteerling.loss.SmoothedConceptLoss
+      - 1.0
+    token_residual:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    token_residual:
+      _target_: babysteerling.metric.TokenAccuracy
+    concept:
+      _target_: babysteerling.metric.ConceptAUC
+    causal_concept_effect:
+      _target_: babysteerling.metric.CausalConceptEffect
+    causal_concept_effect_concept:
+      _target_: babysteerling.metric.CausalConceptEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity
+    perplexity_residual:
+      _target_: babysteerling.metric.Perplexity

@@ -1,0 +1,58 @@
+# @package _global_
+# Concept steering model (see babysteerling.bottleneck.concept_steering.ConceptSteeringMixin):
+# logits = head(latent) + W_c c, interventions = override c + inject K at steering.inj_layer.
+bottleneck:
+  bottleneck: concept_steering
+  tie_weights: true
+
+loss:
+  losses:
+    token:
+      - _target_: babysteerling.loss.TokenLoss
+      - 1.0
+    concept:
+      - _target_: babysteerling.loss.ConceptLoss
+      - 1.0
+    express_on:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    express_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    express_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    inject_on:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    inject_off:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+    inject_on_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 1.0
+      - 1.0
+    inject_off_pred:
+      - _target_: babysteerling.loss.ExpressLoss
+        target: 0.0
+      - 1.0
+  metrics:
+    token:
+      _target_: babysteerling.metric.TokenAccuracy
+    concept:
+      _target_: babysteerling.metric.ConceptAUC
+    causal_concept_effect:
+      _target_: babysteerling.metric.CausalConceptEffect
+    lifted_mass_effect:
+      _target_: babysteerling.metric.LiftedMassEffect
+    perplexity:
+      _target_: babysteerling.metric.Perplexity
